@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#271d20"/>
+      <stop offset="100%" stop-color="#130d0e"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="24" y1="24" x2="104" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f3b6c7"/>
+      <stop offset="55%" stop-color="#ffe7fc"/>
+      <stop offset="100%" stop-color="#f2b2f2"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="32" fill="url(#bg)" stroke="#534448" stroke-width="3"/>
+  <circle cx="64" cy="64" r="34" stroke="url(#accent)" stroke-width="5" stroke-dasharray="12 6" opacity="0.45"/>
+  <path d="M64 34c9 0 16 8 13 17-2 6-8 9-13 9 0-9-8-14-14-11 2-9 8-15 14-15z" fill="url(#accent)"/>
+  <path d="M94 64c0 9-8 16-17 13-6-2-9-8-9-13 9 0 14-8 11-14 9 2 15 8 15 14z" fill="url(#accent)" opacity="0.88"/>
+  <path d="M64 94c-9 0-16-8-13-17 2-6 8-9 13-9 0 9 8 14 14 11-2 9-8 15-14 15z" fill="url(#accent)" opacity="0.78"/>
+  <path d="M34 64c0-9 8-16 17-13 6 2 9 8 9 13-9 0-14 8-11 14-9-2-15-8-15-14z" fill="url(#accent)" opacity="0.92"/>
+  <circle cx="64" cy="64" r="10" fill="#130d0e" stroke="url(#accent)" stroke-width="4"/>
+</svg>

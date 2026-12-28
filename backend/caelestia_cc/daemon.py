@@ -1,0 +1,365 @@
+"""Root systemd daemon (caelestia-controlcenterd) exposing a local JSON-RPC Unix socket."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import grp
+import json
+import logging
+import os
+import signal
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .constants import SOCKET_PATH, SYSTEM_STATE_FILE
+from .hardware import HardwareBackend, validate_curve
+from .profiles import StateStore
+from .rgb_effects import SoftwareRgbEngine
+
+log = logging.getLogger("caelestia_cc.daemon")
+
+
+class ControlCenterDaemon:
+    """Async Unix-socket hardware daemon for ASUS TUF laptops."""
+
+    def __init__(
+        self,
+        socket_path: Path = SOCKET_PATH,
+        state_path: Path = SYSTEM_STATE_FILE,
+        hw: HardwareBackend | None = None,
+        scheme_path: Path | None = None,
+        socket_group: str | None = "wheel",
+    ) -> None:
+        self.socket_path = Path(socket_path)
+        self.hw = hw or HardwareBackend()
+        self.store = StateStore(state_path)
+        self.rgb_engine = SoftwareRgbEngine(self.hw, scheme_path=scheme_path)
+        self.socket_group = socket_group
+        self._server: asyncio.AbstractServer | None = None
+
+    async def restore_all(self) -> dict[str, Any]:
+        """Re-apply saved fan profile, RGB config, battery threshold, and Panel Overdrive."""
+        errors: list[str] = []
+        st = self.store.state
+
+        # 1. Fan profile & custom curves
+        try:
+            prof = self.store.get_profile(st["active_profile"])
+            self.hw.apply_fan_profile(
+                platform_profile=prof["platform_profile"],
+                custom_curve_enabled=bool(prof.get("custom_curve_enabled", False)),
+                cpu_curve=prof.get("cpu_curve"),
+                gpu_curve=prof.get("gpu_curve"),
+            )
+        except Exception as exc:
+            errors.append(f"fans: {exc}")
+
+        # 2. Keyboard RGB brightness, power state & mode
+        rgb = st["rgb"]
+        try:
+            if (self.hw.kbd_led_path / "brightness").exists():
+                self.hw.set_kbd_brightness(int(rgb.get("brightness", 2)))
+        except Exception as exc:
+            errors.append(f"kbd_brightness: {exc}")
+
+        try:
+            if (self.hw.kbd_led_path / "kbd_rgb_state").exists():
+                ps = rgb.get("power_state", {})
+                self.hw.set_kbd_rgb_state(
+                    boot=bool(ps.get("boot", True)),
+                    awake=bool(ps.get("awake", True)),
+                    sleep=bool(ps.get("sleep", False)),
+                    shutdown=bool(ps.get("shutdown", False)),
+                )
+        except Exception as exc:
+            errors.append(f"kbd_rgb_state: {exc}")
+
+        try:
+            if (self.hw.kbd_led_path / "kbd_rgb_mode").exists():
+                await self.rgb_engine.apply(rgb, persist_nvram=False)
+        except Exception as exc:
+            errors.append(f"kbd_rgb_mode: {exc}")
+
+        # 3. Battery charge limit
+        try:
+            if self.hw.find_battery() is not None:
+                self.hw.set_battery_limit(int(st.get("battery_limit", 80)))
+        except Exception as exc:
+            errors.append(f"battery_limit: {exc}")
+
+        # 4. Panel Overdrive
+        try:
+            if self.hw.find_panel_overdrive_path() is not None:
+                self.hw.set_panel_overdrive(bool(st.get("panel_overdrive", False)))
+        except Exception as exc:
+            errors.append(f"panel_overdrive: {exc}")
+
+        return {"restored": len(errors) == 0, "errors": errors}
+
+    async def handle_command(self, req: dict[str, Any]) -> dict[str, Any]:
+        cmd = str(req.get("cmd", ""))
+        params = req.get("params") or {}
+
+        if cmd == "ping":
+            return {"ok": True, "version": __version__}
+
+        if cmd == "get_status":
+            telemetry = self.hw.read_telemetry()
+            return {
+                "ok": True,
+                "version": __version__,
+                "daemon_connected": True,
+                "state": self.store.state,
+                "profiles": self.store.list_profiles(),
+                "telemetry": telemetry,
+            }
+
+        if cmd == "get_telemetry":
+            return {"ok": True, "telemetry": self.hw.read_telemetry()}
+
+        if cmd == "set_fan_profile":
+            profile_id = str(params["profile_id"])
+            prof = self.store.set_active_profile(profile_id)
+            self.hw.apply_fan_profile(
+                platform_profile=prof["platform_profile"],
+                custom_curve_enabled=bool(prof.get("custom_curve_enabled", False)),
+                cpu_curve=prof.get("cpu_curve"),
+                gpu_curve=prof.get("gpu_curve"),
+            )
+            return {"ok": True, "active_profile": profile_id, "profile": prof}
+
+        if cmd == "cycle_fan_profile":
+            prof = self.store.cycle_profile()
+            self.hw.apply_fan_profile(
+                platform_profile=prof["platform_profile"],
+                custom_curve_enabled=bool(prof.get("custom_curve_enabled", False)),
+                cpu_curve=prof.get("cpu_curve"),
+                gpu_curve=prof.get("gpu_curve"),
+            )
+            return {"ok": True, "active_profile": prof["id"], "profile": prof}
+
+        if cmd == "save_profile":
+            prof = self.store.save_profile(
+                name=str(params.get("name", "Custom")),
+                platform_profile=str(params.get("platform_profile", "balanced")),
+                custom_curve_enabled=bool(params.get("custom_curve_enabled", True)),
+                cpu_curve=params.get("cpu_curve"),
+                gpu_curve=params.get("gpu_curve"),
+                profile_id=params.get("profile_id"),
+            )
+            if params.get("activate", False) or self.store.state["active_profile"] == prof["id"]:
+                self.store.set_active_profile(prof["id"])
+                self.hw.apply_fan_profile(
+                    platform_profile=prof["platform_profile"],
+                    custom_curve_enabled=bool(prof.get("custom_curve_enabled", False)),
+                    cpu_curve=prof.get("cpu_curve"),
+                    gpu_curve=prof.get("gpu_curve"),
+                )
+            return {"ok": True, "profile": prof, "profiles": self.store.list_profiles()}
+
+        if cmd == "rename_profile":
+            prof = self.store.rename_profile(str(params["profile_id"]), str(params["new_name"]))
+            return {"ok": True, "profile": prof, "profiles": self.store.list_profiles()}
+
+        if cmd == "delete_profile":
+            pid = str(params["profile_id"])
+            self.store.delete_profile(pid)
+            active = self.store.get_profile(self.store.state["active_profile"])
+            self.hw.apply_fan_profile(
+                platform_profile=active["platform_profile"],
+                custom_curve_enabled=bool(active.get("custom_curve_enabled", False)),
+                cpu_curve=active.get("cpu_curve"),
+                gpu_curve=active.get("gpu_curve"),
+            )
+            return {"ok": True, "active_profile": active["id"], "profiles": self.store.list_profiles()}
+
+        if cmd == "reset_profile":
+            pid = str(params["profile_id"])
+            prof = self.store.reset_builtin_profile(pid)
+            if self.store.state["active_profile"] == pid:
+                self.hw.apply_fan_profile(
+                    platform_profile=prof["platform_profile"],
+                    custom_curve_enabled=bool(prof.get("custom_curve_enabled", False)),
+                    cpu_curve=prof.get("cpu_curve"),
+                    gpu_curve=prof.get("gpu_curve"),
+                )
+            return {"ok": True, "profile": prof, "profiles": self.store.list_profiles()}
+
+        if cmd == "set_fan_curves":
+            pid = str(params.get("profile_id") or self.store.state["active_profile"])
+            prof = self.store.get_profile(pid)
+            cpu_c = validate_curve(params["cpu_curve"]) if "cpu_curve" in params else prof["cpu_curve"]
+            gpu_c = validate_curve(params["gpu_curve"]) if "gpu_curve" in params else prof["gpu_curve"]
+            enabled = bool(params.get("enabled", True))
+            updated = self.store.save_profile(
+                name=prof["name"],
+                platform_profile=prof["platform_profile"],
+                custom_curve_enabled=enabled,
+                cpu_curve=cpu_c,
+                gpu_curve=gpu_c,
+                profile_id=pid,
+            )
+            if self.store.state["active_profile"] == pid:
+                self.hw.apply_fan_profile(
+                    platform_profile=updated["platform_profile"],
+                    custom_curve_enabled=enabled,
+                    cpu_curve=cpu_c,
+                    gpu_curve=gpu_c,
+                )
+            return {"ok": True, "profile": updated}
+
+        if cmd == "set_rgb":
+            rgb = self.store.update_rgb(
+                mode=params.get("mode"),
+                color=params.get("color"),
+                speed=params.get("speed"),
+                brightness=params.get("brightness"),
+                caelestia_token=params.get("caelestia_token"),
+                power_state=params.get("power_state"),
+            )
+            if params.get("brightness") is not None and (self.hw.kbd_led_path / "brightness").exists():
+                self.hw.set_kbd_brightness(int(rgb["brightness"]))
+            if params.get("power_state") is not None and (self.hw.kbd_led_path / "kbd_rgb_state").exists():
+                ps = rgb["power_state"]
+                self.hw.set_kbd_rgb_state(
+                    boot=bool(ps.get("boot", True)),
+                    awake=bool(ps.get("awake", True)),
+                    sleep=bool(ps.get("sleep", False)),
+                    shutdown=bool(ps.get("shutdown", False)),
+                )
+            if (self.hw.kbd_led_path / "kbd_rgb_mode").exists():
+                await self.rgb_engine.apply(rgb, persist_nvram=bool(params.get("persist_nvram", False)))
+            return {"ok": True, "rgb": rgb}
+
+        if cmd == "cycle_rgb_mode":
+            rgb = self.store.cycle_rgb_mode()
+            if (self.hw.kbd_led_path / "kbd_rgb_mode").exists():
+                await self.rgb_engine.apply(rgb, persist_nvram=False)
+            return {"ok": True, "rgb": rgb}
+
+        if cmd == "step_rgb_brightness":
+            delta = int(params.get("delta", 1))
+            cur, mx = self.hw.get_kbd_brightness()
+            new_val = max(0, min(mx, cur + delta))
+            if (self.hw.kbd_led_path / "brightness").exists():
+                self.hw.set_kbd_brightness(new_val)
+            rgb = self.store.update_rgb(brightness=new_val)
+            return {"ok": True, "brightness": new_val, "max_brightness": mx, "rgb": rgb}
+
+        if cmd == "set_battery_limit":
+            limit = int(params["limit"])
+            applied = self.hw.set_battery_limit(limit)
+            self.store.set_battery_limit(applied)
+            return {"ok": True, "battery_limit": applied}
+
+        if cmd == "set_panel_overdrive":
+            enabled = bool(params["enabled"])
+            applied = self.hw.set_panel_overdrive(enabled)
+            self.store.set_panel_overdrive(applied)
+            return {"ok": True, "panel_overdrive": applied}
+
+        if cmd == "update_settings":
+            settings = self.store.update_settings(dict(params))
+            return {"ok": True, "settings": settings}
+
+        if cmd == "update_hotkeys":
+            hotkeys = self.store.update_hotkeys(list(params.get("hotkeys", [])))
+            return {"ok": True, "hotkeys": hotkeys}
+
+        if cmd == "restore_all":
+            res = await self.restore_all()
+            return {"ok": True, **res}
+
+        return {"ok": False, "error": f"Unknown command: {cmd}"}
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw = await asyncio.wait_for(reader.readline(), timeout=10.0)
+            if not raw:
+                return
+            try:
+                req = json.loads(raw.decode("utf-8"))
+                resp = await self.handle_command(req)
+            except Exception as exc:
+                log.exception("Command error")
+                resp = {"ok": False, "error": str(exc)}
+            writer.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+            await writer.drain()
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    def _configure_socket_permissions(self) -> None:
+        try:
+            os.chmod(self.socket_path, 0o660)
+            if self.socket_group and os.geteuid() == 0:
+                gid = grp.getgrnam(self.socket_group).gr_gid
+                os.chown(self.socket_path, 0, gid)
+        except (OSError, KeyError) as exc:
+            log.warning("Could not apply group '%s' to socket: %s", self.socket_group, exc)
+
+    async def start(self) -> None:
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.socket_path.exists():
+            self.socket_path.unlink()
+
+        self._server = await asyncio.start_unix_server(self._handle_client, path=str(self.socket_path))
+        self._configure_socket_permissions()
+        log.info("Listening on %s", self.socket_path)
+        res = await self.restore_all()
+        if res["errors"]:
+            log.warning("Restore completed with warnings: %s", res["errors"])
+
+    async def stop(self) -> None:
+        await self.rgb_engine.stop()
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+        if self.socket_path.exists():
+            try:
+                self.socket_path.unlink()
+            except OSError:
+                pass
+
+    async def serve_forever(self) -> None:
+        await self.start()
+        stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except NotImplementedError:
+                pass
+        await stop_event.wait()
+        await self.stop()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Caelestia ControlCenter hardware daemon")
+    parser.add_argument("--socket", type=Path, default=SOCKET_PATH)
+    parser.add_argument("--state", type=Path, default=SYSTEM_STATE_FILE)
+    parser.add_argument("--group", type=str, default="wheel")
+    parser.add_argument("--verbose", "-v", action="store_true")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="[%(levelname)s] %(name)s: %(message)s",
+    )
+    daemon = ControlCenterDaemon(
+        socket_path=args.socket,
+        state_path=args.state,
+        socket_group=args.group,
+    )
+    asyncio.run(daemon.serve_forever())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

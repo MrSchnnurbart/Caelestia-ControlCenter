@@ -1,0 +1,4 @@
+module core
+singleton Theme 1.0 Theme.qml
+singleton I18n 1.0 I18n.qml
+singleton Backend 1.0 Backend.qml

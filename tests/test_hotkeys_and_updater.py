@@ -1,0 +1,96 @@
+"""Unit tests for FN hotkeys (Hyprland Lua generation, device parsing) and Git auto-updater."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+
+from caelestia_cc.cli import build_parser
+from caelestia_cc.hotkeys import detect_touchpad_name, render_hyprland_binds_lua
+from caelestia_cc.updater import apply_update, check_update
+
+
+class TestHotkeysAndUpdater(unittest.TestCase):
+    def test_cli_parser_and_help(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["battery", "80"])
+        self.assertEqual(args.command, "battery")
+        self.assertEqual(args.limit, 80)
+        self.assertIn("battery", parser.format_help())
+
+    def test_detect_touchpad_from_hyprctl_json(self) -> None:
+        sample = json.dumps({
+            "mice": [
+                {"name": "logitech-g-pro"},
+                {"name": "asup1205:00-093a:2008-touchpad"},
+            ]
+        })
+        self.assertEqual(detect_touchpad_name(sample), "asup1205:00-093a:2008-touchpad")
+
+    def test_render_hyprland_binds_lua(self) -> None:
+        lua = render_hyprland_binds_lua()
+        self.assertIn('hl.bind("XF86Launch1", hl.dsp.exec_cmd("caelestia-cc hotkey armoury")', lua)
+        self.assertIn('hl.bind("XF86Launch3", hl.dsp.exec_cmd("caelestia-cc hotkey aura")', lua)
+        self.assertIn('hl.bind("XF86TouchpadToggle", hl.dsp.exec_cmd("caelestia-cc hotkey touchpad")', lua)
+        self.assertIn('hl.bind("XF86RFKill", hl.dsp.exec_cmd("caelestia-cc hotkey airplane")', lua)
+
+    def test_git_check_and_apply_update(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bare = root / "remote.git"
+            work_up = root / "upstream"
+            local = root / "local"
+
+            def git(cwd: Path, *args: str) -> None:
+                subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+
+            bare.mkdir()
+            git(bare, "init", "--bare", "-b", "main")
+
+            subprocess.run(["git", "clone", str(bare), str(work_up)], check=True, capture_output=True)
+            git(work_up, "config", "user.name", "Tester")
+            git(work_up, "config", "user.email", "tester@example.com")
+            (work_up / "VERSION").write_text("1.0.0\n")
+            git(work_up, "add", "VERSION")
+            git(work_up, "commit", "-m", "Initial v1.0.0")
+            git(work_up, "push", "-u", "origin", "main")
+
+            subprocess.run(["git", "clone", str(bare), str(local)], check=True, capture_output=True)
+            git(local, "config", "user.name", "Tester")
+            git(local, "config", "user.email", "tester@example.com")
+
+            # Initially up to date
+            chk0 = check_update(local)
+            self.assertTrue(chk0["ok"])
+            self.assertFalse(chk0["update_available"])
+
+            # Push a new commit upstream
+            (work_up / "VERSION").write_text("1.1.0\n")
+            git(work_up, "add", "VERSION")
+            git(work_up, "commit", "-m", "feat: release v1.1.0")
+            git(work_up, "push", "origin", "main")
+
+            # Check detects update + changelog
+            chk1 = check_update(local)
+            self.assertTrue(chk1["ok"])
+            self.assertTrue(chk1["update_available"])
+            self.assertEqual(chk1["behind"], 1)
+            self.assertEqual(chk1["remote_version"], "1.1.0")
+            self.assertEqual(chk1["changelog"][0]["subject"], "feat: release v1.1.0")
+
+            # Apply update pulls fast-forward cleanly
+            res = apply_update(local)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["updated"])
+            self.assertEqual(res["version"], "1.1.0")
+            self.assertEqual((local / "VERSION").read_text().strip(), "1.1.0")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Caelestia ControlCenter
+GenericName=Hardware Control Center
+GenericName[fr]=Centre de contrôle matériel
+Comment=Manage ASUS fans, curves, keyboard RGB, battery care, and FN keys with Caelestia Material 3 design
+Comment[fr]=Contrôle des ventilateurs, courbes, clavier RGB, batterie et touches FN pour ASUS sous Caelestia Shell
+Exec=/usr/local/bin/caelestia-cc ui
+Icon=caelestia-controlcenter
+Terminal=false
+Categories=System;Settings;HardwareSettings;
+Keywords=asus;tuf;rog;fan;rgb;keyboard;battery;caelestia;control;armoury;aura;
+StartupNotify=false

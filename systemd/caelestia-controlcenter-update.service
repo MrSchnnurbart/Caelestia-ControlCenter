@@ -1,0 +1,8 @@
+[Unit]
+Description=Caelestia ControlCenter Automatic Git Update Check
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/caelestia-cc update --auto
