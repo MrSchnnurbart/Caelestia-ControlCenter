@@ -180,7 +180,7 @@ DEFAULT_RGB_STATE: dict[str, Any] = {
 DEFAULT_HOTKEYS: list[dict[str, Any]] = [
     {
         "id": "armoury",
-        "keys": ["XF86Launch1", "XF86Launch4"],
+        "keys": ["XF86Launch1"],
         "primary_key": "XF86Launch1",
         "label_fr": "Armoury Crate (Ouvrir / Fermer ControlCenter)",
         "label_en": "Armoury Crate (Toggle ControlCenter)",
@@ -202,8 +202,8 @@ DEFAULT_HOTKEYS: list[dict[str, Any]] = [
     },
     {
         "id": "fan",
-        "keys": ["XF86Launch2", "XF86Prog1"],
-        "primary_key": "XF86Launch2",
+        "keys": ["XF86Launch4", "XF86Fn_F5", "XF86Launch2"],
+        "primary_key": "XF86Launch4",
         "label_fr": "Ventilateurs — Changer de profil",
         "label_en": "Fans — Cycle cooling profile",
         "hw_label": "Fn + F5 / Fan",

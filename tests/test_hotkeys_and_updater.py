@@ -34,11 +34,27 @@ class TestHotkeysAndUpdater(unittest.TestCase):
         self.assertEqual(detect_touchpad_name(sample), "asup1205:00-093a:2008-touchpad")
 
     def test_render_hyprland_binds_lua(self) -> None:
+        import ctypes
+        from caelestia_cc.constants import DEFAULT_HOTKEYS
+
         lua = render_hyprland_binds_lua()
         self.assertIn('hl.bind("XF86Launch1", hl.dsp.exec_cmd("caelestia-cc hotkey armoury")', lua)
         self.assertIn('hl.bind("XF86Launch3", hl.dsp.exec_cmd("caelestia-cc hotkey aura")', lua)
+        self.assertIn('hl.bind("XF86Fn_F5", hl.dsp.exec_cmd("caelestia-cc hotkey fan")', lua)
         self.assertIn('hl.bind("XF86TouchpadToggle", hl.dsp.exec_cmd("caelestia-cc hotkey touchpad")', lua)
         self.assertIn('hl.bind("XF86RFKill", hl.dsp.exec_cmd("caelestia-cc hotkey airplane")', lua)
+
+        # Verify every default hotkey uses a valid XKB keysym (prevents Hyprland config errors)
+        try:
+            xkb = ctypes.CDLL("libxkbcommon.so.0")
+            xkb.xkb_keysym_from_name.argtypes = [ctypes.c_char_p, ctypes.c_int]
+            xkb.xkb_keysym_from_name.restype = ctypes.c_uint32
+            for entry in DEFAULT_HOTKEYS:
+                for key in entry["keys"]:
+                    sym = xkb.xkb_keysym_from_name(key.encode("utf-8"), 0)
+                    self.assertNotEqual(sym, 0, f"Invalid XKB keysym in DEFAULT_HOTKEYS: {key}")
+        except OSError:
+            pass
 
     def test_git_check_and_apply_update(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
