@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
-from caelestia_cc.daemon import ControlCenterDaemon
+from caelestia_cc.daemon import ControlCenterDaemon, is_ite5570_airplane_report
 from caelestia_cc.hardware import HardwareBackend
 from caelestia_cc.profiles import StateStore
 from caelestia_cc.rgb_effects import read_caelestia_color, temp_to_rgb
@@ -64,6 +64,12 @@ class TestProfilesAndDaemon(unittest.TestCase):
         hot = temp_to_rgb(94.0)
         self.assertGreater(cool[2], cool[0])  # blue dominant when cool
         self.assertGreater(hot[0], hot[2])    # red dominant when hot
+
+    def test_ite5570_hidraw_airplane_report_detection(self) -> None:
+        self.assertTrue(is_ite5570_airplane_report(bytes([0x04, 0x01])))
+        self.assertFalse(is_ite5570_airplane_report(bytes([0x04, 0x00])))
+        self.assertTrue(is_ite5570_airplane_report(bytes([0x5A, 0x88, 0x00])))
+        self.assertFalse(is_ite5570_airplane_report(bytes([0x5A, 0x00, 0x00])))
 
     def test_daemon_socket_rpc_and_software_rgb_cmd0(self) -> None:
         sock_path = self.root / "daemon.sock"

@@ -28,6 +28,19 @@ _KEY_WLAN = 238
 _KEY_RFKILL = 247
 
 
+def is_ite5570_airplane_report(data: bytes) -> bool:
+    """Return True if a raw ITE5570 (0B05:19B6) HID report represents an Airplane Mode press."""
+    if len(data) < 2:
+        return False
+    # Standard HID Wireless Radio Controls (Report ID 0x04, bit 0 = Wireless Radio Button press)
+    if data[0] == 0x04 and (data[1] & 0x01) != 0:
+        return True
+    # ASUS HID vendor hotkey report (Report ID 0x5a, code 0x88=RFKill or 0x5d/5e/5f=WLAN)
+    if data[0] == 0x5A and data[1] in (0x88, 0x5D, 0x5E, 0x5F):
+        return True
+    return False
+
+
 class ControlCenterDaemon:
     """Async Unix-socket hardware daemon for ASUS TUF laptops."""
 
@@ -49,6 +62,7 @@ class ControlCenterDaemon:
         self._last_platform_profile: str | None = None
         self._suppress_watch_until: float = 0.0
         self._input_fds: list[int] = []
+        self._hidraw_fds: list[int] = []
         self._last_airplane_ts: float = -10.0
         self._airplane_lock_file = self.socket_path.parent / "airplane.lock"
 
@@ -88,6 +102,40 @@ class ControlCenterDaemon:
             loop.add_reader(fd, self._on_input_readable, fd, dev_name)
             log.info("Watching hardware hotkeys on %s (%s)", dev_node, dev_name)
 
+        # Also watch /dev/hidraw* for ITE5570 (0B05:19B6) Wireless Radio Controls (Fn+F12)
+        hidraw_sys = Path("/sys/class/hidraw")
+        if hidraw_sys.is_dir():
+            for hr in sorted(hidraw_sys.glob("hidraw*")):
+                uevent = hr / "device/uevent"
+                if not uevent.is_file():
+                    continue
+                try:
+                    utext = uevent.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                if "ITE5570" not in utext and "00000B05:000019B6" not in utext:
+                    continue
+                dev_node = Path("/dev") / hr.name
+                try:
+                    fd = os.open(str(dev_node), os.O_RDONLY | os.O_NONBLOCK)
+                except OSError as exc:
+                    log.debug("Cannot open %s: %s", dev_node, exc)
+                    continue
+                self._hidraw_fds.append(fd)
+                loop.add_reader(fd, self._on_hidraw_readable, fd, hr.name)
+                log.info("Watching ASUS ITE5570 HID reports on %s", dev_node)
+
+    def _on_hidraw_readable(self, fd: int, hr_name: str) -> None:
+        try:
+            data = os.read(fd, 64)
+        except (BlockingIOError, OSError):
+            return
+        if not data:
+            return
+        log.info("ITE5570 hidraw (%s) report: %s", hr_name, data.hex(" "))
+        if is_ite5570_airplane_report(data):
+            self._toggle_airplane_debounced(source=f"hidraw:{hr_name}:{data.hex()}")
+
     def _on_input_readable(self, fd: int, dev_name: str) -> None:
         size = _INPUT_EVENT_STRUCT.size
         try:
@@ -103,13 +151,15 @@ class ControlCenterDaemon:
                     self._toggle_airplane_debounced(source=f"evdev:{dev_name}:{code}")
                 else:
                     log.info("ASUS hotkey event: %s keycode=%d", dev_name, code)
+            elif ev_type != 0 and "ite5570" in dev_name.lower():
+                log.info("ITE5570 raw input event: type=%d code=%d value=%d", ev_type, code, value)
 
     def _stop_input_watchers(self) -> None:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
-        for fd in self._input_fds:
+        for fd in self._input_fds + self._hidraw_fds:
             if loop is not None:
                 try:
                     loop.remove_reader(fd)
@@ -120,6 +170,7 @@ class ControlCenterDaemon:
             except OSError:
                 pass
         self._input_fds.clear()
+        self._hidraw_fds.clear()
 
     def _apply_profile_hardware(self, prof: dict[str, Any]) -> None:
         self._suppress_watch_until = asyncio.get_running_loop().time() + 1.0
