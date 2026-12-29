@@ -64,7 +64,7 @@ class TestHotkeysAndUpdater(unittest.TestCase):
         self.assertIn('hl.bind("XF86Launch4", hl.dsp.exec_cmd("caelestia-cc hotkey aura")', lua)
         self.assertIn('hl.bind("XF86Fn_F5", hl.dsp.exec_cmd("caelestia-cc hotkey fan")', lua)
         self.assertIn('hl.bind("XF86TouchpadToggle", hl.dsp.exec_cmd("caelestia-cc hotkey touchpad")', lua)
-        self.assertIn('hl.bind("XF86RFKill", hl.dsp.exec_cmd("caelestia-cc hotkey airplane")', lua)
+        self.assertIn('hl.bind("XF86RFKill", hl.dsp.exec_cmd("caelestia-cc hotkey airplane-key")', lua)
 
         # Verify every default hotkey uses a valid XKB keysym (prevents Hyprland config errors)
         try:

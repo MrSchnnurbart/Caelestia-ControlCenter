@@ -227,7 +227,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hk = sub.add_parser("hotkey", help="Trigger a special/FN hotkey action")
     p_hk.add_argument(
         "action",
-        choices=["armoury", "aura", "fan", "kbd-up", "kbd-down", "touchpad", "screenshot", "airplane", "display"],
+        choices=["armoury", "aura", "fan", "kbd-up", "kbd-down", "touchpad", "screenshot", "airplane", "airplane-key", "display"],
     )
 
     # sync-binds

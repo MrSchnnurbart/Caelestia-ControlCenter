@@ -85,10 +85,18 @@ def send_toast_to_active_user(title: str, message: str, icon: str = "tune", leve
         env = {
             "HOME": pw.pw_dir,
             "USER": pw.pw_name,
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
             "XDG_RUNTIME_DIR": str(entry),
             "DBUS_SESSION_BUS_ADDRESS": f"unix:path={entry}/bus",
             "PATH": "/usr/local/bin:/usr/bin:/bin",
         }
+        # Detect active Wayland display socket (required by quickshell / caelestia shell ipc)
+        wl_sockets = sorted(
+            p.name for p in entry.glob("wayland-*") if not p.name.endswith(".lock") and p.is_socket()
+        )
+        if wl_sockets:
+            env["WAYLAND_DISPLAY"] = wl_sockets[0]
         hypr_dir = entry / "hypr"
         if hypr_dir.is_dir():
             sigs = [d.name for d in hypr_dir.iterdir() if d.is_dir()]
@@ -236,11 +244,41 @@ def read_rfkill_soft_states(rfkill_sysfs: Path = Path("/sys/class/rfkill")) -> l
     return states
 
 
-def toggle_airplane_mode(rfkill_sysfs: Path = Path("/sys/class/rfkill")) -> dict[str, Any]:
-    """True toggle for Airplane Mode (Wi-Fi + Bluetooth) via rfkill, immune to locale."""
+def kernel_handles_rfkill_key(proc_input_devices: Path = Path("/proc/bus/input/devices")) -> bool:
+    """Return True if the Linux kernel rfkill-input handler is attached to input devices."""
+    try:
+        text = proc_input_devices.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    for line in text.splitlines():
+        if line.startswith("H: Handlers=") and "rfkill" in line.split():
+            return True
+    return False
+
+
+def toggle_airplane_mode(
+    rfkill_sysfs: Path = Path("/sys/class/rfkill"),
+    from_hardware_key: bool = False,
+    proc_input_devices: Path = Path("/proc/bus/input/devices"),
+) -> dict[str, Any]:
+    """True toggle for Airplane Mode (Wi-Fi + Bluetooth), cooperating with kernel rfkill-input."""
     rfkill = shutil.which("rfkill")
     if not rfkill:
         return {"ok": False, "error": "rfkill not installed"}
+
+    if from_hardware_key and kernel_handles_rfkill_key(proc_input_devices):
+        # Kernel rfkill-input already toggled all radios when KEY_RFKILL was pressed.
+        # Wait briefly for the kernel workqueue to finish, then report the resulting state.
+        import time
+
+        time.sleep(0.15)
+        soft_states = read_rfkill_soft_states(rfkill_sysfs)
+        airplane = bool(soft_states) and all(soft_states)
+        if airplane:
+            send_toast("Mode Avion activé", "Wi-Fi & Bluetooth coupés", "airplanemode_active", "warn")
+        else:
+            send_toast("Mode Avion désactivé", "Wi-Fi & Bluetooth rétablis", "airplanemode_inactive", "info")
+        return {"ok": True, "airplane": airplane, "handled_by_kernel": True}
 
     soft_states = read_rfkill_soft_states(rfkill_sysfs)
     all_blocked = bool(soft_states) and all(soft_states)
@@ -370,7 +408,10 @@ def handle_hotkey(action: str, client: ControlCenterClient, repo_root: Path | No
         return trigger_screenshot()
 
     if action == "airplane":
-        return toggle_airplane_mode()
+        return toggle_airplane_mode(from_hardware_key=False)
+
+    if action == "airplane-key":
+        return toggle_airplane_mode(from_hardware_key=True)
 
     if action == "display":
         return cycle_display_mode()
@@ -402,8 +443,9 @@ def render_hyprland_binds_lua(
             key_s = str(key).strip()
             if not key_s:
                 continue
+            bind_action = "airplane-key" if (action == "airplane" and key_s == "XF86RFKill") else action
             opts = f'{{ locked = {"true" if locked else "false"}, description = "ControlCenter: {desc}" }}'
-            lines.append(f'hl.bind("{key_s}", hl.dsp.exec_cmd("{cli_bin} hotkey {action}"), {opts})')
+            lines.append(f'hl.bind("{key_s}", hl.dsp.exec_cmd("{cli_bin} hotkey {bind_action}"), {opts})')
     lines.append("")
     return "\n".join(lines)
 
