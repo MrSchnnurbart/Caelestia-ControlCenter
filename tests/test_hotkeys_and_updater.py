@@ -44,15 +44,44 @@ class TestHotkeysAndUpdater(unittest.TestCase):
         )
 
     def test_rfkill_soft_states_locale_independent(self) -> None:
+        from unittest.mock import patch
+        from caelestia_cc.hotkeys import toggle_airplane_mode
+
         with tempfile.TemporaryDirectory() as tmp:
             rf = Path(tmp)
             (rf / "rfkill0").mkdir()
             (rf / "rfkill1").mkdir()
+            (rf / "rfkill0/type").write_text("bluetooth\n")
+            (rf / "rfkill1/type").write_text("wlan\n")
             (rf / "rfkill0/soft").write_text("1\n")
             (rf / "rfkill1/soft").write_text("0\n")
             self.assertEqual(read_rfkill_soft_states(rf), [True, False])
-            (rf / "rfkill1/soft").write_text("1\n")
-            self.assertEqual(read_rfkill_soft_states(rf), [True, True])
+
+            lock = rf / "airplane.lock"
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **_kwargs):
+                calls.append(cmd)
+                if "block" in cmd:
+                    (rf / "rfkill0/soft").write_text("1\n")
+                    (rf / "rfkill1/soft").write_text("1\n")
+                elif "unblock" in cmd:
+                    (rf / "rfkill0/soft").write_text("0\n")
+                    (rf / "rfkill1/soft").write_text("0\n")
+
+            with patch("caelestia_cc.hotkeys.subprocess.run", side_effect=fake_run), \
+                 patch("caelestia_cc.hotkeys.subprocess.Popen"), \
+                 patch("caelestia_cc.hotkeys.send_toast"):
+                # 1st press: wlan is unblocked -> blocks all
+                r1 = toggle_airplane_mode(rfkill_sysfs=rf, lock_file=lock, debounce_seconds=0.5)
+                self.assertEqual(r1, {"ok": True, "airplane": True})
+                # Immediate duplicate event (dual WMI+ITE) -> debounced!
+                r_dup = toggle_airplane_mode(rfkill_sysfs=rf, lock_file=lock, debounce_seconds=0.5)
+                self.assertTrue(r_dup.get("debounced"))
+                # 2nd press after debounce -> unblocks all
+                r2 = toggle_airplane_mode(rfkill_sysfs=rf, lock_file=lock, debounce_seconds=0.0)
+                self.assertEqual(r2, {"ok": True, "airplane": False})
+                self.assertEqual(read_rfkill_soft_states(rf), [False, False])
 
     def test_render_hyprland_binds_lua(self) -> None:
         import ctypes
@@ -64,7 +93,8 @@ class TestHotkeysAndUpdater(unittest.TestCase):
         self.assertIn('hl.bind("XF86Launch4", hl.dsp.exec_cmd("caelestia-cc hotkey aura")', lua)
         self.assertIn('hl.bind("XF86Fn_F5", hl.dsp.exec_cmd("caelestia-cc hotkey fan")', lua)
         self.assertIn('hl.bind("XF86TouchpadToggle", hl.dsp.exec_cmd("caelestia-cc hotkey touchpad")', lua)
-        self.assertIn('hl.bind("XF86RFKill", hl.dsp.exec_cmd("caelestia-cc hotkey airplane-key")', lua)
+        self.assertIn('hl.bind("XF86RFKill", hl.dsp.exec_cmd("caelestia-cc hotkey airplane")', lua)
+        self.assertIn('hl.bind("XF86WLAN", hl.dsp.exec_cmd("caelestia-cc hotkey airplane")', lua)
 
         # Verify every default hotkey uses a valid XKB keysym (prevents Hyprland config errors)
         try:

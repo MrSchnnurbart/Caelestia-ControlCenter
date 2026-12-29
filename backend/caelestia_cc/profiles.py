@@ -117,6 +117,8 @@ class StateStore:
                         enabled_prev = by_id[key_id].get("enabled", True)
                         by_id[key_id].update(defaults_by_id[key_id])
                         by_id[key_id]["enabled"] = enabled_prev
+            if by_id.get("airplane", {}).get("keys") == ["XF86RFKill"]:
+                by_id["airplane"]["keys"] = ["XF86RFKill", "XF86WLAN"]
             base["hotkeys"] = hotkeys
 
     def save(self) -> None:

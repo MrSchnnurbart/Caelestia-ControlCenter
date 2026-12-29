@@ -14,6 +14,7 @@ from .constants import DEFAULT_HOTKEYS, HYPR_BINDS_FILE, USER_CONFIG_DIR
 
 TOUCHPAD_STATE_FILE = USER_CONFIG_DIR / ".touchpad-disabled"
 DISPLAY_MODE_FILE = USER_CONFIG_DIR / ".display-mode"
+AIRPLANE_LOCK_FILE = USER_CONFIG_DIR / ".airplane-toggle.lock"
 
 RGB_MODE_LABELS = {
     "static": "Statique",
@@ -215,20 +216,29 @@ def toggle_touchpad() -> dict[str, Any]:
     return {"ok": True, "device": devices[0], "devices": devices, "enabled": new_enabled, "applied": applied}
 
 
-def read_rfkill_soft_states(rfkill_sysfs: Path = Path("/sys/class/rfkill")) -> list[bool]:
-    """Read soft-block states (True = blocked, False = unblocked) locale-independently."""
-    states: list[bool] = []
+def read_rfkill_devices(rfkill_sysfs: Path = Path("/sys/class/rfkill")) -> list[dict[str, Any]]:
+    """Read rfkill devices with locale-independent soft-block boolean."""
+    devices: list[dict[str, Any]] = []
     if rfkill_sysfs.is_dir():
         for entry in sorted(rfkill_sysfs.glob("rfkill*")):
             soft_file = entry / "soft"
             if soft_file.is_file():
                 try:
-                    states.append(soft_file.read_text(encoding="utf-8").strip() == "1")
+                    dev_type = (entry / "type").read_text(encoding="utf-8").strip().lower() if (entry / "type").is_file() else ""
+                    soft = soft_file.read_text(encoding="utf-8").strip() == "1"
+                    devices.append({"id": entry.name, "type": dev_type, "soft": soft})
                 except OSError:
                     continue
-    if states:
-        return states
+    return devices
 
+
+def read_rfkill_soft_states(rfkill_sysfs: Path = Path("/sys/class/rfkill")) -> list[bool]:
+    """Read soft-block states (True = blocked, False = unblocked) locale-independently."""
+    devs = read_rfkill_devices(rfkill_sysfs)
+    if devs:
+        return [bool(d["soft"]) for d in devs]
+
+    states: list[bool] = []
     rfkill = shutil.which("rfkill")
     if rfkill:
         env = os.environ.copy()
@@ -244,53 +254,58 @@ def read_rfkill_soft_states(rfkill_sysfs: Path = Path("/sys/class/rfkill")) -> l
     return states
 
 
-def kernel_handles_rfkill_key(proc_input_devices: Path = Path("/proc/bus/input/devices")) -> bool:
-    """Return True if the Linux kernel rfkill-input handler is attached to input devices."""
-    try:
-        text = proc_input_devices.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return False
-    for line in text.splitlines():
-        if line.startswith("H: Handlers=") and "rfkill" in line.split():
-            return True
-    return False
-
-
 def toggle_airplane_mode(
     rfkill_sysfs: Path = Path("/sys/class/rfkill"),
-    from_hardware_key: bool = False,
-    proc_input_devices: Path = Path("/proc/bus/input/devices"),
+    lock_file: Path = AIRPLANE_LOCK_FILE,
+    debounce_seconds: float = 0.65,
 ) -> dict[str, Any]:
-    """True toggle for Airplane Mode (Wi-Fi + Bluetooth), cooperating with kernel rfkill-input."""
+    """True toggle for Airplane Mode (Wi-Fi + Bluetooth) with atomic debounce for dual WMI/ITE events."""
+    import fcntl
+    import time
+
     rfkill = shutil.which("rfkill")
     if not rfkill:
         return {"ok": False, "error": "rfkill not installed"}
 
-    if from_hardware_key and kernel_handles_rfkill_key(proc_input_devices):
-        # Kernel rfkill-input already toggled all radios when KEY_RFKILL was pressed.
-        # Wait briefly for the kernel workqueue to finish, then report the resulting state.
-        import time
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_file, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        lf.seek(0)
+        raw_ts = lf.read().strip()
+        now = time.monotonic()
+        if raw_ts:
+            try:
+                if now - float(raw_ts) < debounce_seconds:
+                    return {"ok": True, "debounced": True}
+            except ValueError:
+                pass
 
-        time.sleep(0.15)
-        soft_states = read_rfkill_soft_states(rfkill_sysfs)
-        airplane = bool(soft_states) and all(soft_states)
-        if airplane:
-            send_toast("Mode Avion activé", "Wi-Fi & Bluetooth coupés", "airplanemode_active", "warn")
-        else:
+        devs = read_rfkill_devices(rfkill_sysfs)
+        soft_states = [bool(d["soft"]) for d in devs] if devs else read_rfkill_soft_states(rfkill_sysfs)
+        wlan_blocked = any(d["type"] == "wlan" and d["soft"] for d in devs)
+        all_blocked = bool(soft_states) and all(soft_states)
+        currently_airplane = wlan_blocked or all_blocked
+
+        if currently_airplane:
+            subprocess.run([rfkill, "unblock", "all"], capture_output=True, timeout=2.0, check=False)
+            nmcli = shutil.which("nmcli")
+            if nmcli:
+                subprocess.run([nmcli, "radio", "wifi", "on"], capture_output=True, timeout=2.0, check=False)
+            btctl = shutil.which("bluetoothctl")
+            if btctl:
+                subprocess.Popen([btctl, "power", "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            result_airplane = False
             send_toast("Mode Avion désactivé", "Wi-Fi & Bluetooth rétablis", "airplanemode_inactive", "info")
-        return {"ok": True, "airplane": airplane, "handled_by_kernel": True}
+        else:
+            subprocess.run([rfkill, "block", "all"], capture_output=True, timeout=2.0, check=False)
+            result_airplane = True
+            send_toast("Mode Avion activé", "Wi-Fi & Bluetooth coupés", "airplanemode_active", "warn")
 
-    soft_states = read_rfkill_soft_states(rfkill_sysfs)
-    all_blocked = bool(soft_states) and all(soft_states)
-
-    if all_blocked:
-        subprocess.run([rfkill, "unblock", "all"], capture_output=True, timeout=2.0, check=False)
-        send_toast("Mode Avion désactivé", "Wi-Fi & Bluetooth rétablis", "airplanemode_inactive", "info")
-        return {"ok": True, "airplane": False}
-
-    subprocess.run([rfkill, "block", "all"], capture_output=True, timeout=2.0, check=False)
-    send_toast("Mode Avion activé", "Wi-Fi & Bluetooth coupés", "airplanemode_active", "warn")
-    return {"ok": True, "airplane": True}
+        lf.seek(0)
+        lf.truncate()
+        lf.write(f"{time.monotonic():.6f}\n")
+        lf.flush()
+        return {"ok": True, "airplane": result_airplane}
 
 
 def cycle_display_mode(monitors_json: str | None = None) -> dict[str, Any]:
@@ -407,11 +422,8 @@ def handle_hotkey(action: str, client: ControlCenterClient, repo_root: Path | No
     if action == "screenshot":
         return trigger_screenshot()
 
-    if action == "airplane":
-        return toggle_airplane_mode(from_hardware_key=False)
-
-    if action == "airplane-key":
-        return toggle_airplane_mode(from_hardware_key=True)
+    if action in ("airplane", "airplane-key"):
+        return toggle_airplane_mode()
 
     if action == "display":
         return cycle_display_mode()
@@ -443,9 +455,8 @@ def render_hyprland_binds_lua(
             key_s = str(key).strip()
             if not key_s:
                 continue
-            bind_action = "airplane-key" if (action == "airplane" and key_s == "XF86RFKill") else action
             opts = f'{{ locked = {"true" if locked else "false"}, description = "ControlCenter: {desc}" }}'
-            lines.append(f'hl.bind("{key_s}", hl.dsp.exec_cmd("{cli_bin} hotkey {bind_action}"), {opts})')
+            lines.append(f'hl.bind("{key_s}", hl.dsp.exec_cmd("{cli_bin} hotkey {action}"), {opts})')
     lines.append("")
     return "\n".join(lines)
 

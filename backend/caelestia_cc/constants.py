@@ -268,7 +268,7 @@ DEFAULT_HOTKEYS: list[dict[str, Any]] = [
     },
     {
         "id": "airplane",
-        "keys": ["XF86RFKill"],
+        "keys": ["XF86RFKill", "XF86WLAN"],
         "primary_key": "XF86RFKill",
         "label_fr": "Mode Avion (Wi-Fi + Bluetooth)",
         "label_en": "Airplane Mode (Wi-Fi + Bluetooth)",
