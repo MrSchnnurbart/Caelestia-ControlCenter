@@ -9,17 +9,23 @@ import json
 import logging
 import os
 import signal
+import struct
 from pathlib import Path
 from typing import Any
 
 from . import __version__
 from .constants import SOCKET_PATH, SYSTEM_STATE_FILE
 from .hardware import HardwareBackend, validate_curve
-from .hotkeys import send_toast_to_active_user
+from .hotkeys import send_toast_to_active_user, toggle_airplane_mode
 from .profiles import StateStore
 from .rgb_effects import SoftwareRgbEngine
 
 log = logging.getLogger("caelestia_cc.daemon")
+
+_INPUT_EVENT_STRUCT = struct.Struct("llHHi")
+_EV_KEY = 1
+_KEY_WLAN = 238
+_KEY_RFKILL = 247
 
 
 class ControlCenterDaemon:
@@ -42,6 +48,78 @@ class ControlCenterDaemon:
         self._watcher_task: asyncio.Task[None] | None = None
         self._last_platform_profile: str | None = None
         self._suppress_watch_until: float = 0.0
+        self._input_fds: list[int] = []
+        self._last_airplane_ts: float = -10.0
+        self._airplane_lock_file = self.socket_path.parent / "airplane.lock"
+
+    def _toggle_airplane_debounced(self, source: str = "rpc") -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        if now - self._last_airplane_ts < 0.65:
+            log.debug("Debounced duplicate airplane event from %s", source)
+            return {"ok": True, "debounced": True}
+        self._last_airplane_ts = now
+        log.info("Toggling airplane mode (source=%s)", source)
+        return toggle_airplane_mode(lock_file=self._airplane_lock_file, debounce_seconds=0.0)
+
+    def _start_input_watchers(self) -> None:
+        """Listen directly on ASUS WMI & ITE5570 kernel evdev nodes for KEY_RFKILL / KEY_WLAN."""
+        if os.geteuid() != 0:
+            return
+        loop = asyncio.get_running_loop()
+        input_sys = Path("/sys/class/input")
+        if not input_sys.is_dir():
+            return
+        for name_file in sorted(input_sys.glob("event*/device/name")):
+            try:
+                dev_name = name_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if not any(tok in dev_name.lower() for tok in ("asus", "ite5570")):
+                continue
+            ev_name = name_file.parents[1].name
+            dev_node = Path("/dev/input") / ev_name
+            try:
+                fd = os.open(str(dev_node), os.O_RDONLY | os.O_NONBLOCK)
+            except OSError as exc:
+                log.debug("Cannot open %s (%s): %s", dev_node, dev_name, exc)
+                continue
+            self._input_fds.append(fd)
+            loop.add_reader(fd, self._on_input_readable, fd, dev_name)
+            log.info("Watching hardware hotkeys on %s (%s)", dev_node, dev_name)
+
+    def _on_input_readable(self, fd: int, dev_name: str) -> None:
+        size = _INPUT_EVENT_STRUCT.size
+        try:
+            data = os.read(fd, size * 32)
+        except BlockingIOError:
+            return
+        except OSError:
+            return
+        for off in range(0, len(data) - (len(data) % size), size):
+            _sec, _usec, ev_type, code, value = _INPUT_EVENT_STRUCT.unpack_from(data, off)
+            if ev_type == _EV_KEY and value == 1:
+                if code in (_KEY_RFKILL, _KEY_WLAN):
+                    self._toggle_airplane_debounced(source=f"evdev:{dev_name}:{code}")
+                else:
+                    log.info("ASUS hotkey event: %s keycode=%d", dev_name, code)
+
+    def _stop_input_watchers(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        for fd in self._input_fds:
+            if loop is not None:
+                try:
+                    loop.remove_reader(fd)
+                except Exception:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._input_fds.clear()
 
     def _apply_profile_hardware(self, prof: dict[str, Any]) -> None:
         self._suppress_watch_until = asyncio.get_running_loop().time() + 1.0
@@ -287,6 +365,9 @@ class ControlCenterDaemon:
             res = await self.restore_all()
             return {"ok": True, **res}
 
+        if cmd == "toggle_airplane":
+            return self._toggle_airplane_debounced(source="rpc")
+
         return {"ok": False, "error": f"Unknown command: {cmd}"}
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -330,8 +411,10 @@ class ControlCenterDaemon:
         if res["errors"]:
             log.warning("Restore completed with warnings: %s", res["errors"])
         self._watcher_task = asyncio.create_task(self._watch_platform_profile_loop())
+        self._start_input_watchers()
 
     async def stop(self) -> None:
+        self._stop_input_watchers()
         if self._watcher_task and not self._watcher_task.done():
             self._watcher_task.cancel()
             try:

@@ -94,15 +94,19 @@ class TestHotkeysAndUpdater(unittest.TestCase):
         self.assertIn('hl.bind("XF86Fn_F5", hl.dsp.exec_cmd("caelestia-cc hotkey fan")', lua)
         self.assertIn('hl.bind("XF86TouchpadToggle", hl.dsp.exec_cmd("caelestia-cc hotkey touchpad")', lua)
         self.assertIn('hl.bind("XF86RFKill", hl.dsp.exec_cmd("caelestia-cc hotkey airplane")', lua)
+        self.assertIn('hl.bind("code:255", hl.dsp.exec_cmd("caelestia-cc hotkey airplane")', lua)
         self.assertIn('hl.bind("XF86WLAN", hl.dsp.exec_cmd("caelestia-cc hotkey airplane")', lua)
 
-        # Verify every default hotkey uses a valid XKB keysym (prevents Hyprland config errors)
+        # Verify every default hotkey uses a valid XKB keysym or Hyprland code:<N>
         try:
             xkb = ctypes.CDLL("libxkbcommon.so.0")
             xkb.xkb_keysym_from_name.argtypes = [ctypes.c_char_p, ctypes.c_int]
             xkb.xkb_keysym_from_name.restype = ctypes.c_uint32
             for entry in DEFAULT_HOTKEYS:
                 for key in entry["keys"]:
+                    if key.startswith("code:"):
+                        self.assertTrue(key[5:].isdigit())
+                        continue
                     sym = xkb.xkb_keysym_from_name(key.encode("utf-8"), 0)
                     self.assertNotEqual(sym, 0, f"Invalid XKB keysym in DEFAULT_HOTKEYS: {key}")
         except OSError:

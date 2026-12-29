@@ -267,6 +267,7 @@ def toggle_airplane_mode(
     if not rfkill:
         return {"ok": False, "error": "rfkill not installed"}
 
+    toast_fn = send_toast_to_active_user if os.geteuid() == 0 else send_toast
     lock_file.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_file, "a+", encoding="utf-8") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
@@ -295,11 +296,11 @@ def toggle_airplane_mode(
             if btctl:
                 subprocess.Popen([btctl, "power", "on"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             result_airplane = False
-            send_toast("Mode Avion désactivé", "Wi-Fi & Bluetooth rétablis", "airplanemode_inactive", "info")
+            toast_fn("Mode Avion désactivé", "Wi-Fi & Bluetooth rétablis", "airplanemode_inactive", "info")
         else:
             subprocess.run([rfkill, "block", "all"], capture_output=True, timeout=2.0, check=False)
             result_airplane = True
-            send_toast("Mode Avion activé", "Wi-Fi & Bluetooth coupés", "airplanemode_active", "warn")
+            toast_fn("Mode Avion activé", "Wi-Fi & Bluetooth coupés", "airplanemode_active", "warn")
 
         lf.seek(0)
         lf.truncate()
@@ -423,6 +424,12 @@ def handle_hotkey(action: str, client: ControlCenterClient, repo_root: Path | No
         return trigger_screenshot()
 
     if action in ("airplane", "airplane-key"):
+        try:
+            resp = client.request("toggle_airplane")
+            if resp.get("ok"):
+                return resp
+        except DaemonUnavailableError:
+            pass
         return toggle_airplane_mode()
 
     if action == "display":
