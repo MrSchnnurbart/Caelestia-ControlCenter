@@ -29,11 +29,16 @@ _KEY_RFKILL = 247
 
 
 def is_ite5570_airplane_report(data: bytes) -> bool:
-    """Return True if a raw ITE5570 (0B05:19B6) HID report represents an Airplane Mode press."""
+    """Return True if a raw ITE5570 (0B05:19B6) HID report represents an Airplane Mode press.
+
+    Note: On ASUS TUF F16 (FX607VUR), ITE5570's dedicated Wireless Radio Controls device
+    has a firmware quirk where pressing Fn+F12 emits Report ID 0x04 with payload 0x00
+    (burst of 2-4 packets) instead of 0x01, causing Linux hid-input to ignore it.
+    """
     if len(data) < 2:
         return False
-    # Standard HID Wireless Radio Controls (Report ID 0x04, bit 0 = Wireless Radio Button press)
-    if data[0] == 0x04 and (data[1] & 0x01) != 0:
+    # Dedicated HID Wireless Radio Controls report (Report ID 0x04: 0x01 standard, 0x00 TUF F16 quirk)
+    if data[0] == 0x04:
         return True
     # ASUS HID vendor hotkey report (Report ID 0x5a, code 0x88=RFKill or 0x5d/5e/5f=WLAN)
     if data[0] == 0x5A and data[1] in (0x88, 0x5D, 0x5E, 0x5F):

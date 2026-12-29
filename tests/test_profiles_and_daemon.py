@@ -67,7 +67,8 @@ class TestProfilesAndDaemon(unittest.TestCase):
 
     def test_ite5570_hidraw_airplane_report_detection(self) -> None:
         self.assertTrue(is_ite5570_airplane_report(bytes([0x04, 0x01])))
-        self.assertFalse(is_ite5570_airplane_report(bytes([0x04, 0x00])))
+        self.assertTrue(is_ite5570_airplane_report(bytes([0x04, 0x00])))  # ASUS TUF F16 FX607VUR firmware quirk
+        self.assertFalse(is_ite5570_airplane_report(bytes([0x01, 0x00])))
         self.assertTrue(is_ite5570_airplane_report(bytes([0x5A, 0x88, 0x00])))
         self.assertFalse(is_ite5570_airplane_report(bytes([0x5A, 0x00, 0x00])))
 
