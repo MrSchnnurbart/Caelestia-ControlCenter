@@ -104,7 +104,20 @@ class StateStore:
             base["settings"].update(loaded["settings"])
 
         if isinstance(loaded.get("hotkeys"), list) and loaded["hotkeys"]:
-            base["hotkeys"] = loaded["hotkeys"]
+            hotkeys = loaded["hotkeys"]
+            # Migrate legacy v1 shifted ASUS TUF keymap (armoury=XF86Launch1, aura=XF86Launch3, fan=XF86Launch4/Prog1)
+            by_id = {h.get("id"): h for h in hotkeys if isinstance(h, dict)}
+            if (
+                by_id.get("armoury", {}).get("primary_key") == "XF86Launch1"
+                and by_id.get("aura", {}).get("primary_key") == "XF86Launch3"
+            ):
+                defaults_by_id = {h["id"]: copy.deepcopy(h) for h in DEFAULT_HOTKEYS}
+                for key_id in ("armoury", "aura", "fan"):
+                    if key_id in by_id and key_id in defaults_by_id:
+                        enabled_prev = by_id[key_id].get("enabled", True)
+                        by_id[key_id].update(defaults_by_id[key_id])
+                        by_id[key_id]["enabled"] = enabled_prev
+            base["hotkeys"] = hotkeys
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

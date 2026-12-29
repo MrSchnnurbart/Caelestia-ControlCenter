@@ -12,7 +12,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 from caelestia_cc.cli import build_parser
-from caelestia_cc.hotkeys import detect_touchpad_name, render_hyprland_binds_lua
+from caelestia_cc.hotkeys import (
+    detect_touchpad_devices,
+    detect_touchpad_name,
+    read_rfkill_soft_states,
+    render_hyprland_binds_lua,
+)
 from caelestia_cc.updater import apply_update, check_update
 
 
@@ -28,18 +33,35 @@ class TestHotkeysAndUpdater(unittest.TestCase):
         sample = json.dumps({
             "mice": [
                 {"name": "logitech-g-pro"},
+                {"name": "asup1205:00-093a:2008-mouse"},
                 {"name": "asup1205:00-093a:2008-touchpad"},
             ]
         })
         self.assertEqual(detect_touchpad_name(sample), "asup1205:00-093a:2008-touchpad")
+        self.assertEqual(
+            detect_touchpad_devices(sample),
+            ["asup1205:00-093a:2008-touchpad", "asup1205:00-093a:2008-mouse"],
+        )
+
+    def test_rfkill_soft_states_locale_independent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rf = Path(tmp)
+            (rf / "rfkill0").mkdir()
+            (rf / "rfkill1").mkdir()
+            (rf / "rfkill0/soft").write_text("1\n")
+            (rf / "rfkill1/soft").write_text("0\n")
+            self.assertEqual(read_rfkill_soft_states(rf), [True, False])
+            (rf / "rfkill1/soft").write_text("1\n")
+            self.assertEqual(read_rfkill_soft_states(rf), [True, True])
 
     def test_render_hyprland_binds_lua(self) -> None:
         import ctypes
         from caelestia_cc.constants import DEFAULT_HOTKEYS
 
         lua = render_hyprland_binds_lua()
-        self.assertIn('hl.bind("XF86Launch1", hl.dsp.exec_cmd("caelestia-cc hotkey armoury")', lua)
-        self.assertIn('hl.bind("XF86Launch3", hl.dsp.exec_cmd("caelestia-cc hotkey aura")', lua)
+        # ASUS TUF F16 exact WMI keymap: Armoury Crate = XF86Launch3, Aura (Fn+F4) = XF86Launch4, Fan (Fn+F5) = XF86Fn_F5
+        self.assertIn('hl.bind("XF86Launch3", hl.dsp.exec_cmd("caelestia-cc hotkey armoury")', lua)
+        self.assertIn('hl.bind("XF86Launch4", hl.dsp.exec_cmd("caelestia-cc hotkey aura")', lua)
         self.assertIn('hl.bind("XF86Fn_F5", hl.dsp.exec_cmd("caelestia-cc hotkey fan")', lua)
         self.assertIn('hl.bind("XF86TouchpadToggle", hl.dsp.exec_cmd("caelestia-cc hotkey touchpad")', lua)
         self.assertIn('hl.bind("XF86RFKill", hl.dsp.exec_cmd("caelestia-cc hotkey airplane")', lua)

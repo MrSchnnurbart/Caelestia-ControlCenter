@@ -15,6 +15,7 @@ from typing import Any
 from . import __version__
 from .constants import SOCKET_PATH, SYSTEM_STATE_FILE
 from .hardware import HardwareBackend, validate_curve
+from .hotkeys import send_toast_to_active_user
 from .profiles import StateStore
 from .rgb_effects import SoftwareRgbEngine
 
@@ -38,6 +39,55 @@ class ControlCenterDaemon:
         self.rgb_engine = SoftwareRgbEngine(self.hw, scheme_path=scheme_path)
         self.socket_group = socket_group
         self._server: asyncio.AbstractServer | None = None
+        self._watcher_task: asyncio.Task[None] | None = None
+        self._last_platform_profile: str | None = None
+        self._suppress_watch_until: float = 0.0
+
+    def _apply_profile_hardware(self, prof: dict[str, Any]) -> None:
+        self._suppress_watch_until = asyncio.get_running_loop().time() + 1.0
+        self.hw.apply_fan_profile(
+            platform_profile=prof["platform_profile"],
+            custom_curve_enabled=bool(prof.get("custom_curve_enabled", False)),
+            cpu_curve=prof.get("cpu_curve"),
+            gpu_curve=prof.get("gpu_curve"),
+        )
+        self._last_platform_profile = prof["platform_profile"]
+
+    async def _watch_platform_profile_loop(self) -> None:
+        """Detect hardware Fn+F5 switches handled directly in kernel by asus-wmi."""
+        self._last_platform_profile = self.hw.get_platform_profile()
+        try:
+            while True:
+                await asyncio.sleep(0.25)
+                if not self.hw.platform_profile_path.exists():
+                    continue
+                loop = asyncio.get_running_loop()
+                if loop.time() < self._suppress_watch_until:
+                    continue
+                current = self.hw.get_platform_profile()
+                if current and current != self._last_platform_profile:
+                    self._last_platform_profile = current
+                    log.info("External platform_profile change detected (Fn+F5): %s", current)
+                    if current in self.store.state["profiles"]:
+                        prof = self.store.set_active_profile(current)
+                        # Re-apply custom curve if enabled on that profile (kernel resets pwm_enable on Fn+F5)
+                        if prof.get("custom_curve_enabled", False) and self.hw.find_hwmon("asus_custom_fan_curve") is not None:
+                            try:
+                                self.hw.set_fan_curves(
+                                    cpu_curve=prof.get("cpu_curve"),
+                                    gpu_curve=prof.get("gpu_curve"),
+                                    enabled=True,
+                                )
+                            except Exception as exc:
+                                log.warning("Failed to reapply fan curve after Fn+F5: %s", exc)
+                        send_toast_to_active_user(
+                            "Profil Ventilateurs (Fn+F5)",
+                            f"Actif : {prof['name']}",
+                            "mode_fan",
+                            "info",
+                        )
+        except asyncio.CancelledError:
+            raise
 
     async def restore_all(self) -> dict[str, Any]:
         """Re-apply saved fan profile, RGB config, battery threshold, and Panel Overdrive."""
@@ -47,12 +97,7 @@ class ControlCenterDaemon:
         # 1. Fan profile & custom curves
         try:
             prof = self.store.get_profile(st["active_profile"])
-            self.hw.apply_fan_profile(
-                platform_profile=prof["platform_profile"],
-                custom_curve_enabled=bool(prof.get("custom_curve_enabled", False)),
-                cpu_curve=prof.get("cpu_curve"),
-                gpu_curve=prof.get("gpu_curve"),
-            )
+            self._apply_profile_hardware(prof)
         except Exception as exc:
             errors.append(f"fans: {exc}")
 
@@ -122,22 +167,12 @@ class ControlCenterDaemon:
         if cmd == "set_fan_profile":
             profile_id = str(params["profile_id"])
             prof = self.store.set_active_profile(profile_id)
-            self.hw.apply_fan_profile(
-                platform_profile=prof["platform_profile"],
-                custom_curve_enabled=bool(prof.get("custom_curve_enabled", False)),
-                cpu_curve=prof.get("cpu_curve"),
-                gpu_curve=prof.get("gpu_curve"),
-            )
+            self._apply_profile_hardware(prof)
             return {"ok": True, "active_profile": profile_id, "profile": prof}
 
         if cmd == "cycle_fan_profile":
             prof = self.store.cycle_profile()
-            self.hw.apply_fan_profile(
-                platform_profile=prof["platform_profile"],
-                custom_curve_enabled=bool(prof.get("custom_curve_enabled", False)),
-                cpu_curve=prof.get("cpu_curve"),
-                gpu_curve=prof.get("gpu_curve"),
-            )
+            self._apply_profile_hardware(prof)
             return {"ok": True, "active_profile": prof["id"], "profile": prof}
 
         if cmd == "save_profile":
@@ -151,12 +186,7 @@ class ControlCenterDaemon:
             )
             if params.get("activate", False) or self.store.state["active_profile"] == prof["id"]:
                 self.store.set_active_profile(prof["id"])
-                self.hw.apply_fan_profile(
-                    platform_profile=prof["platform_profile"],
-                    custom_curve_enabled=bool(prof.get("custom_curve_enabled", False)),
-                    cpu_curve=prof.get("cpu_curve"),
-                    gpu_curve=prof.get("gpu_curve"),
-                )
+                self._apply_profile_hardware(prof)
             return {"ok": True, "profile": prof, "profiles": self.store.list_profiles()}
 
         if cmd == "rename_profile":
@@ -167,24 +197,14 @@ class ControlCenterDaemon:
             pid = str(params["profile_id"])
             self.store.delete_profile(pid)
             active = self.store.get_profile(self.store.state["active_profile"])
-            self.hw.apply_fan_profile(
-                platform_profile=active["platform_profile"],
-                custom_curve_enabled=bool(active.get("custom_curve_enabled", False)),
-                cpu_curve=active.get("cpu_curve"),
-                gpu_curve=active.get("gpu_curve"),
-            )
+            self._apply_profile_hardware(active)
             return {"ok": True, "active_profile": active["id"], "profiles": self.store.list_profiles()}
 
         if cmd == "reset_profile":
             pid = str(params["profile_id"])
             prof = self.store.reset_builtin_profile(pid)
             if self.store.state["active_profile"] == pid:
-                self.hw.apply_fan_profile(
-                    platform_profile=prof["platform_profile"],
-                    custom_curve_enabled=bool(prof.get("custom_curve_enabled", False)),
-                    cpu_curve=prof.get("cpu_curve"),
-                    gpu_curve=prof.get("gpu_curve"),
-                )
+                self._apply_profile_hardware(prof)
             return {"ok": True, "profile": prof, "profiles": self.store.list_profiles()}
 
         if cmd == "set_fan_curves":
@@ -202,12 +222,7 @@ class ControlCenterDaemon:
                 profile_id=pid,
             )
             if self.store.state["active_profile"] == pid:
-                self.hw.apply_fan_profile(
-                    platform_profile=updated["platform_profile"],
-                    custom_curve_enabled=enabled,
-                    cpu_curve=cpu_c,
-                    gpu_curve=gpu_c,
-                )
+                self._apply_profile_hardware(updated)
             return {"ok": True, "profile": updated}
 
         if cmd == "set_rgb":
@@ -314,8 +329,16 @@ class ControlCenterDaemon:
         res = await self.restore_all()
         if res["errors"]:
             log.warning("Restore completed with warnings: %s", res["errors"])
+        self._watcher_task = asyncio.create_task(self._watch_platform_profile_loop())
 
     async def stop(self) -> None:
+        if self._watcher_task and not self._watcher_task.done():
+            self._watcher_task.cancel()
+            try:
+                await self._watcher_task
+            except asyncio.CancelledError:
+                pass
+            self._watcher_task = None
         await self.rgb_engine.stop()
         if self._server is not None:
             self._server.close()

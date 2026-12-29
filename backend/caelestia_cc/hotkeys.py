@@ -57,80 +57,193 @@ def send_toast(title: str, message: str, icon: str = "tune", level: str = "info"
             pass
 
 
-def detect_touchpad_name(hyprctl_output: str | None = None) -> str | None:
-    """Detect the active touchpad device name from `hyprctl devices -j`."""
+def send_toast_to_active_user(title: str, message: str, icon: str = "tune", level: str = "info") -> None:
+    """Send a Caelestia toast from root daemon to the active desktop user session."""
+    if os.geteuid() != 0:
+        send_toast(title, message, icon, level)
+        return
+
+    import pwd
+
+    run_user = Path("/run/user")
+    if not run_user.is_dir():
+        return
+
+    for entry in sorted(run_user.iterdir()):
+        if not entry.name.isdigit():
+            continue
+        uid = int(entry.name)
+        if uid < 1000:
+            continue
+        if not (entry / "quickshell").exists() and not (entry / "hypr").exists():
+            continue
+        try:
+            pw = pwd.getpwuid(uid)
+        except KeyError:
+            continue
+
+        env = {
+            "HOME": pw.pw_dir,
+            "USER": pw.pw_name,
+            "XDG_RUNTIME_DIR": str(entry),
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={entry}/bus",
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+        }
+        hypr_dir = entry / "hypr"
+        if hypr_dir.is_dir():
+            sigs = [d.name for d in hypr_dir.iterdir() if d.is_dir()]
+            if sigs:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = sigs[0]
+
+        caelestia_bin = shutil.which("caelestia")
+        cmd = (
+            [caelestia_bin, "shell", "ipc", "toaster", level, title, message, icon]
+            if caelestia_bin
+            else [shutil.which("notify-send") or "notify-send", "-u", "low", title, message]
+        )
+        try:
+            subprocess.Popen(
+                cmd,
+                user=uid,
+                group=pw.pw_gid,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return
+        except OSError:
+            continue
+
+
+def detect_touchpad_devices(hyprctl_output: str | None = None) -> list[str]:
+    """Detect the laptop touchpad and any sibling HID mouse interface sharing its prefix."""
     raw = hyprctl_output
     if raw is None:
         hyprctl = shutil.which("hyprctl")
         if not hyprctl:
-            return None
+            return []
         try:
             proc = subprocess.run([hyprctl, "devices", "-j"], capture_output=True, text=True, timeout=2.0, check=False)
             if proc.returncode != 0:
-                return None
+                return []
             raw = proc.stdout
         except (OSError, subprocess.TimeoutExpired):
-            return None
+            return []
 
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
-        return None
+        return []
 
-    mice = data.get("mice", []) if isinstance(data, dict) else []
-    for dev in mice:
-        name = str(dev.get("name", ""))
-        if any(tok in name.lower() for tok in ("touchpad", "synaptics", "elan", "asup")):
-            return name
-    return None
+    mice = [str(dev.get("name", "")) for dev in (data.get("mice", []) if isinstance(data, dict) else []) if dev.get("name")]
+    primary = [n for n in mice if any(tok in n.lower() for tok in ("touchpad", "synaptics", "elan"))]
+    if not primary:
+        primary = [n for n in mice if "asup" in n.lower()]
+    if not primary:
+        return []
+
+    # Include sibling I2C HID interfaces (e.g. asup1205:00-093a:2008-mouse alongside -touchpad)
+    # Keep primary touchpad device first for clean toast display
+    prefixes = {n.rsplit("-", 1)[0] for n in primary if "-" in n}
+    devices: list[str] = list(primary)
+    for n in mice:
+        if n not in devices and any(n.startswith(pref + "-") for pref in prefixes):
+            devices.append(n)
+    return devices
+
+
+def detect_touchpad_name(hyprctl_output: str | None = None) -> str | None:
+    """Detect the primary touchpad device name from `hyprctl devices -j`."""
+    devs = detect_touchpad_devices(hyprctl_output)
+    for d in devs:
+        if "touchpad" in d.lower():
+            return d
+    return devs[0] if devs else None
 
 
 def toggle_touchpad() -> dict[str, Any]:
-    """Enable/disable the laptop touchpad via Hyprland keyword."""
-    name = detect_touchpad_name()
-    if not name:
+    """Enable/disable the laptop touchpad via Hyprland Lua `hl.device(...)` (or legacy keyword fallback)."""
+    devices = detect_touchpad_devices()
+    if not devices:
         send_toast("Touchpad", "Pavé tactile introuvable sous Hyprland", "touchpad_mouse_off", "warn")
         return {"ok": False, "error": "Touchpad device not found"}
 
     TOUCHPAD_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     currently_disabled = TOUCHPAD_STATE_FILE.exists()
     new_enabled = currently_disabled  # toggle
+    lua_bool = "true" if new_enabled else "false"
 
     hyprctl = shutil.which("hyprctl")
+    applied = False
     if hyprctl:
-        subprocess.run(
-            [hyprctl, "keyword", f"device[{name}]:enabled", "true" if new_enabled else "false"],
-            capture_output=True,
-            timeout=2.0,
-            check=False,
+        # Hyprland 0.57+ Lua config uses `hyprctl eval 'hl.device({ name = "...", enabled = false })'`
+        lua_stmts = "; ".join(
+            f'hl.device({{ name = "{dev.replace(chr(34), "")}", enabled = {lua_bool} }})'
+            for dev in devices
         )
+        proc = subprocess.run([hyprctl, "eval", lua_stmts], capture_output=True, text=True, timeout=2.0, check=False)
+        if proc.returncode == 0 and "error" not in proc.stdout.lower():
+            applied = True
+        else:
+            # Fallback for non-Lua Hyprland setups
+            for dev in devices:
+                r = subprocess.run(
+                    [hyprctl, "keyword", f"device[{dev}]:enabled", lua_bool],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                )
+                if r.returncode == 0 and "ok" in r.stdout.lower():
+                    applied = True
 
     if new_enabled:
         TOUCHPAD_STATE_FILE.unlink(missing_ok=True)
-        send_toast("Touchpad activé", name, "touchpad_mouse", "info")
+        send_toast("Touchpad activé", devices[0], "touchpad_mouse", "info")
     else:
         TOUCHPAD_STATE_FILE.write_text("1\n", encoding="utf-8")
-        send_toast("Touchpad désactivé", name, "touchpad_mouse_off", "info")
+        send_toast("Touchpad désactivé", devices[0], "touchpad_mouse_off", "info")
 
-    return {"ok": True, "device": name, "enabled": new_enabled}
+    return {"ok": True, "device": devices[0], "devices": devices, "enabled": new_enabled, "applied": applied}
 
 
-def toggle_airplane_mode() -> dict[str, Any]:
-    """Toggle Airplane Mode (Wi-Fi + Bluetooth) via rfkill."""
+def read_rfkill_soft_states(rfkill_sysfs: Path = Path("/sys/class/rfkill")) -> list[bool]:
+    """Read soft-block states (True = blocked, False = unblocked) locale-independently."""
+    states: list[bool] = []
+    if rfkill_sysfs.is_dir():
+        for entry in sorted(rfkill_sysfs.glob("rfkill*")):
+            soft_file = entry / "soft"
+            if soft_file.is_file():
+                try:
+                    states.append(soft_file.read_text(encoding="utf-8").strip() == "1")
+                except OSError:
+                    continue
+    if states:
+        return states
+
+    rfkill = shutil.which("rfkill")
+    if rfkill:
+        env = os.environ.copy()
+        env["LC_ALL"] = "C"
+        proc = subprocess.run([rfkill, "--json"], capture_output=True, text=True, env=env, timeout=2.0, check=False)
+        if proc.returncode == 0:
+            try:
+                data = json.loads(proc.stdout)
+                entries = next(iter(data.values()), []) if isinstance(data, dict) else []
+                states = [str(e.get("soft", "")).lower() == "blocked" for e in entries]
+            except (json.JSONDecodeError, StopIteration):
+                pass
+    return states
+
+
+def toggle_airplane_mode(rfkill_sysfs: Path = Path("/sys/class/rfkill")) -> dict[str, Any]:
+    """True toggle for Airplane Mode (Wi-Fi + Bluetooth) via rfkill, immune to locale."""
     rfkill = shutil.which("rfkill")
     if not rfkill:
         return {"ok": False, "error": "rfkill not installed"}
 
-    proc = subprocess.run([rfkill, "--json"], capture_output=True, text=True, timeout=2.0, check=False)
-    all_blocked = False
-    if proc.returncode == 0:
-        try:
-            data = json.loads(proc.stdout)
-            entries = next(iter(data.values()), []) if isinstance(data, dict) else []
-            soft_states = [str(e.get("soft", "")).lower() == "blocked" for e in entries]
-            all_blocked = bool(soft_states) and all(soft_states)
-        except (json.JSONDecodeError, StopIteration):
-            pass
+    soft_states = read_rfkill_soft_states(rfkill_sysfs)
+    all_blocked = bool(soft_states) and all(soft_states)
 
     if all_blocked:
         subprocess.run([rfkill, "unblock", "all"], capture_output=True, timeout=2.0, check=False)

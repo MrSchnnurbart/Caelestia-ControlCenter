@@ -108,6 +108,16 @@ class TestProfilesAndDaemon(unittest.TestCase):
                 # Battery limit & Panel Overdrive
                 self.assertEqual((await rpc("set_battery_limit", {"limit": 60}))["battery_limit"], 60)
                 self.assertTrue((await rpc("set_panel_overdrive", {"enabled": True}))["panel_overdrive"])
+
+                # Simulate hardware Fn+F5 kernel platform_profile switch (quiet)
+                daemon._suppress_watch_until = 0.0
+                (self.sysfs / "firmware/acpi/platform_profile").write_text("quiet\n")
+                (self.sysfs / "class/hwmon/hwmon8/pwm1_enable").write_text("2\n")
+                await asyncio.sleep(0.4)
+                st_after = await rpc("get_status")
+                self.assertEqual(st_after["state"]["active_profile"], "quiet")
+                # Custom curve must be re-applied automatically after kernel Fn+F5 switch
+                self.assertEqual((self.sysfs / "class/hwmon/hwmon8/pwm1_enable").read_text().strip(), "1")
             finally:
                 await daemon.stop()
 
